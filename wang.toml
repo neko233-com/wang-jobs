@@ -1,0 +1,7 @@
+[package]
+name = "wang-jobs"
+version = "0.1.0"
+entry = "src/Lib.wang"
+description = "Bounded deterministic in-memory job queue with leases and explicit retry scheduling"
+
+[dependencies]

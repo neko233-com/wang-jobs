@@ -1,0 +1,12 @@
+import "../src/Lib.wang" as Jobs;
+
+fn main() {
+    var queue = Jobs.NewQueue(256, 3);
+    Assert(queue.Ok);
+    Assert(Jobs.Enqueue(queue, "send-mail-1", "example payload", 100, 0).Ok);
+    var lease = Jobs.Dequeue(queue, 100, 200);
+    Assert(lease.Ok);
+    AssertEq(lease.Attempts, 1);
+    Assert(Jobs.Ack(queue, lease.Key, lease.Token, 101).Ok);
+    AssertEq(Jobs.Inspect(queue, lease.Key, 101).State, "Completed");
+}

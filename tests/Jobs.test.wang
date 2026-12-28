@@ -1,0 +1,91 @@
+import "../src/Lib.wang" as Jobs;
+
+@Test
+fn LeasesAndIdempotency() {
+    var queue = Jobs.NewQueue(4, 3);
+    Assert(queue.Ok);
+    Assert(Jobs.Enqueue(queue, "alpha", "payload", 10, 0).Ok);
+    AssertEq(Jobs.Enqueue(queue, "alpha", "payload", 0, 0).Code, "duplicate");
+    AssertEq(Jobs.Enqueue(queue, "alpha", "other", 0, 0).Code, "conflict");
+    AssertEq(Jobs.Dequeue(queue, 9, 20).Code, "empty");
+    var lease = Jobs.Dequeue(queue, 10, 20);
+    Assert(lease.Ok);
+    AssertEq(lease.Key, "alpha");
+    AssertEq(lease.Attempts, 1);
+    Assert(!Jobs.Ack(queue, "alpha", lease.Token + 1, 11).Ok);
+    Assert(Jobs.Ack(queue, "alpha", lease.Token, 11).Ok);
+    AssertEq(Jobs.Enqueue(queue, "alpha", "payload", 11, 11).Code, "duplicate");
+    Assert(Jobs.Forget(queue, "alpha", 11).Ok);
+    Assert(Jobs.Enqueue(queue, "alpha", "payload", 11, 11).Ok);
+    var newLease = Jobs.Dequeue(queue, 11, 20);
+    Assert(newLease.Token > lease.Token);
+    Assert(!Jobs.Ack(queue, "alpha", lease.Token, 11).Ok);
+}
+
+@Test
+fn ExpiryAndRetry() {
+    var queue = Jobs.NewQueue(2, 3);
+    Assert(Jobs.Enqueue(queue, "a", "p", 0, 0).Ok);
+    var first = Jobs.Dequeue(queue, 0, 10);
+    Assert(Jobs.Nack(queue, "a", first.Token, 1, 5).Ok);
+    AssertEq(Jobs.Dequeue(queue, 4, 10).Code, "empty");
+    var second = Jobs.Dequeue(queue, 5, 10);
+    AssertEq(second.Attempts, 2);
+    Assert(!Jobs.Ack(queue, "a", second.Token, 10).Ok);
+    var third = Jobs.Dequeue(queue, 10, 20);
+    AssertEq(third.Attempts, 3);
+    Assert(third.Token > second.Token);
+    Assert(Jobs.Nack(queue, "a", third.Token, 11, 15).Ok);
+    AssertEq(Jobs.Inspect(queue, "a", 15).State, "Failed");
+    AssertEq(Jobs.Dequeue(queue, 15, 20).Code, "empty");
+}
+
+@Test
+fn CapacityAndClock() {
+    var queue = Jobs.NewQueue(1, 1);
+    Assert(!Jobs.NewQueue(0, 1).Ok);
+    Assert(!Jobs.NewQueue(1, 0).Ok);
+    Assert(Jobs.Enqueue(queue, "a", "p", 1, 1).Ok);
+    AssertEq(Jobs.Enqueue(queue, "b", "p", 1, 1).Code, "full");
+    AssertEq(Jobs.Dequeue(queue, 0, 2).Code, "clock_regression");
+    AssertEq(Jobs.Dequeue(queue, 1, 1).Code, "invalid_expiry");
+    var lease = Jobs.Dequeue(queue, 1, 2);
+    Assert(!Jobs.Forget(queue, "a", 1).Ok);
+    AssertEq(Jobs.Inspect(queue, "a", 2).State, "Failed");
+    Assert(!Jobs.Ack(queue, "a", lease.Token, 2).Ok);
+    Assert(Jobs.Forget(queue, "a", 2).Ok);
+    Assert(Jobs.Enqueue(queue, "b", "p", 2, 2).Ok);
+}
+
+@Test
+fn DeterministicOrdering() {
+    var queue = Jobs.NewQueue(4, 2);
+    Assert(Jobs.Enqueue(queue, "late", "p", 10, 0).Ok);
+    Assert(Jobs.Enqueue(queue, "first", "p", 5, 0).Ok);
+    Assert(Jobs.Enqueue(queue, "second", "p", 5, 0).Ok);
+    var one = Jobs.Dequeue(queue, 10, 20);
+    var two = Jobs.Dequeue(queue, 10, 20);
+    var three = Jobs.Dequeue(queue, 10, 20);
+    AssertEq(one.Key, "first");
+    AssertEq(two.Key, "second");
+    AssertEq(three.Key, "late");
+    AssertEq(Jobs.Dequeue(queue, 10, 20).Code, "empty");
+    Assert(!Jobs.Nack(queue, one.Key, one.Token, 10, 9).Ok);
+    Assert(Jobs.Nack(queue, one.Key, one.Token, 10, 15).Ok);
+    AssertEq(Jobs.Dequeue(queue, 14, 20).Code, "empty");
+    AssertEq(Jobs.Dequeue(queue, 15, 20).Attempts, 2);
+}
+
+@Test
+fn RejectsInvalidInputs() {
+    var queue = Jobs.NewQueue(2, 2);
+    AssertEq(Jobs.Enqueue(queue, "", "p", 0, 0).Code, "invalid_job");
+    AssertEq(Jobs.Enqueue(queue, "a", "p", 0, 1).Code, "invalid_due");
+    AssertEq(Jobs.Inspect(queue, "a", 1).Code, "missing");
+    Assert(!Jobs.NewQueue(4097, 1).Ok);
+    Assert(!Jobs.NewQueue(1, 1001).Ok);
+    Assert(Jobs.Enqueue(queue, "x", "p", 9223372036854775806, 1).Ok);
+    var lease = Jobs.Dequeue(queue, 9223372036854775806, 9223372036854775807);
+    Assert(lease.Ok);
+    Assert(!Jobs.Ack(queue, "x", lease.Token, 9223372036854775807).Ok);
+}

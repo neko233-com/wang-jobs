@@ -1,0 +1,5 @@
+.wang/
+.wang-tmp/
+build/
+*.exe
+.DS_Store
