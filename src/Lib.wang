@@ -134,6 +134,19 @@ fn LeaseCode(queue: Queue, key: string, token: int64, now: int64) -> string {
     return "";
 }
 
+// @api Extend the current unexpired lease without consuming an attempt. | 延长当前未过期租约，不增加任务尝试次数。
+pub fn Renew(queue: Queue, key: string, token: int64, now: int64, expiresAt: int64) -> Outcome {
+    var code = AdvanceClock(queue, now);
+    if (code != "") { return Reply(false, code); }
+    if (expiresAt <= now) { return Reply(false, "invalid_expiry"); }
+    code = LeaseCode(queue, key, token, now);
+    if (code != "") { return Reply(false, code); }
+    var job = queue.Items.Get(Find(queue, key));
+    if (expiresAt < job.ExpiresAt) { return Reply(false, "invalid_expiry"); }
+    job.ExpiresAt = expiresAt;
+    return Reply(true, "");
+}
+
 // @api Complete a job only with its current unexpired token. | 仅用当前未过期令牌确认完成。
 pub fn Ack(queue: Queue, key: string, token: int64, now: int64) -> Outcome {
     var code = AdvanceClock(queue, now);

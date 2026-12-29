@@ -89,3 +89,37 @@ fn RejectsInvalidInputs() {
     Assert(lease.Ok);
     Assert(!Jobs.Ack(queue, "x", lease.Token, 9223372036854775807).Ok);
 }
+
+@Test
+fn RenewCurrentLease() {
+    var queue = Jobs.NewQueue(2, 2);
+    Assert(Jobs.Enqueue(queue, "slow", "payload", 1, 1).Ok);
+    var lease = Jobs.Dequeue(queue, 1, 10);
+    Assert(!Jobs.Renew(queue, "slow", lease.Token + 1, 2, 20).Ok);
+    AssertEq(Jobs.Renew(queue, "slow", lease.Token, 2, 9).Code, "invalid_expiry");
+    Assert(Jobs.Renew(queue, "slow", lease.Token, 3, 20).Ok);
+    Assert(Jobs.Renew(queue, "slow", lease.Token, 3, 20).Ok);
+    AssertEq(Jobs.Dequeue(queue, 10, 30).Code, "empty");
+    var current = Jobs.Inspect(queue, "slow", 10);
+    AssertEq(current.ExpiresAt, 20);
+    AssertEq(current.Token, lease.Token);
+    AssertEq(current.Attempts, 1);
+    Assert(Jobs.Ack(queue, "slow", lease.Token, 19).Ok);
+    Assert(!Jobs.Renew(queue, "slow", lease.Token, 19, 40).Ok);
+}
+
+@Test
+fn RenewCannotResurrectExpiredLease() {
+    var queue = Jobs.NewQueue(2, 2);
+    Assert(Jobs.Enqueue(queue, "one", "p", 0, 0).Ok);
+    var first = Jobs.Dequeue(queue, 0, 5);
+    AssertEq(Jobs.Renew(queue, "one", first.Token, 5, 10).Code, "stale_lease");
+    var second = Jobs.Dequeue(queue, 5, 10);
+    Assert(second.Token > first.Token);
+    AssertEq(second.Attempts, 2);
+    Assert(!Jobs.Renew(queue, "one", first.Token, 6, 20).Ok);
+    Assert(Jobs.Renew(queue, "one", second.Token, 6, 9223372036854775807).Ok);
+    AssertEq(Jobs.Inspect(queue, "one", 9223372036854775806).State, "Leased");
+    AssertEq(Jobs.Renew(queue, "one", second.Token, 9223372036854775807, 9223372036854775807).Code, "invalid_expiry");
+    AssertEq(Jobs.Inspect(queue, "one", 9223372036854775807).State, "Failed");
+}
