@@ -1,0 +1,64 @@
+// Disposable localhost Redis only. Pass a private random namespace and
+// exact verified fixture port. Never target an existing database.
+import "../src/Lib.wang" as Jobs;
+import redis;
+
+fn Racer(port:int32, ns:string, output:Channel<string>) {
+    var client=redis.Connect("127.0.0.1",port);
+    var store=Jobs.NewStore(ns,8,2);
+    var result=Jobs.Claim(client,store,3000);
+    if (result.Claimed) { output.Send("claimed:"+result.Token); }
+    else { output.Send(result.Code); }
+    client.Close();
+}
+fn main() {
+    var args=Os.Args(); AssertEq(args.Len(),2);
+    var port=ParseI32(args.Get(0)); var ns=args.Get(1);
+    var client=redis.Connect("127.0.0.1",port);
+    var store=Jobs.NewStore(ns,8,2);
+    Assert(store.Ok);
+    Assert(Jobs.Enqueue(client,store,"race","茶",0).Ok);
+    AssertEq(Jobs.Enqueue(client,store,"race","茶",0).Code,"duplicate");
+    AssertEq(Jobs.Enqueue(client,store,"race","different",0).Code,"conflict");
+    Assert(Jobs.Enqueue(client,store,"delayed","p",30000).Ok);
+    var result:Channel<string> = Channel.Create(2);
+    wang func Racer(port,ns,result);
+    wang func Racer(port,ns,result);
+    var first=result.Receive(); var second=result.Receive();
+    Assert((first.StartsWith("claimed:")&&second=="empty")||(second.StartsWith("claimed:")&&first=="empty"));
+    var winner=first; if (!winner.StartsWith("claimed:")) { winner=second; }
+    var fence=winner.Substr(8,winner.Len()-8);
+    Assert(Jobs.Ack(client,store,"race",fence).Ok);
+    AssertEq(Jobs.Ack(client,store,"race",fence).Code,"stale_lease");
+    AssertEq(Jobs.Claim(client,store,1000).Code,"empty");
+    AssertEq(Jobs.Enqueue(client,Jobs.NewStore(ns,7,2),"mismatch","p",0).Code,"configuration_mismatch");
+
+    Assert(Jobs.Enqueue(client,store,"expire","payload",0).Ok);
+    var expired=Jobs.Claim(client,store,50);
+    Assert(expired.Claimed); AssertEq(expired.Attempts,1); AssertEq(expired.Payload,"payload");
+    Time.SleepMs(100);
+    var retry=Jobs.Claim(client,store,1000);
+    Assert(retry.Claimed); AssertEq(retry.Key,"expire"); AssertEq(retry.Attempts,2);
+    Assert(retry.Token!=expired.Token);
+    AssertEq(Jobs.Ack(client,store,"expire",expired.Token).Code,"stale_lease");
+    Assert(Jobs.Ack(client,store,"expire",retry.Token).Ok);
+
+    Assert(Jobs.Enqueue(client,store,"fail","p",0).Ok);
+    Assert(Jobs.Claim(client,store,50).Claimed); Time.SleepMs(100);
+    AssertEq(Jobs.Claim(client,store,50).Attempts,2); Time.SleepMs(100);
+    AssertEq(Jobs.Claim(client,store,1000).Code,"empty");
+    AssertEq(client.Hget(ns+":state","fail"),"Failed");
+    // Test-only seed in this reserved fixture namespace. Verify exact token
+    // string above Lua's IEEE-754 exact integer range.
+    client.Hset(ns+":meta","token","9007199254740992");
+    Assert(Jobs.Enqueue(client,store,"wide","p",0).Ok);
+    var wide=Jobs.Claim(client,store,1000);
+    Assert(wide.Claimed); AssertEq(wide.Token,"9007199254740993");
+    Assert(!Jobs.Ack(client,store,"wide","9007199254740992").Ok);
+    Assert(Jobs.Ack(client,store,"wide",wide.Token).Ok);
+    // Test-only namespace corruption must not silently reset fencing.
+    client.Hset(ns+":meta","token","-1");
+    AssertEq(Jobs.Claim(client,store,1000).Code,"corrupt");
+    client.Close();
+    Io.Println("Redis jobs two-client claim race, expiry, idempotency and exact fencing passed");
+}

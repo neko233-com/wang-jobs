@@ -40,3 +40,12 @@ Wang 1.0.9 macOS arm64: 5 VM and 5 native tests verified. The example uses the r
 2026-12-29: lease heartbeat via `Renew` is verified on the current canonical Mac arm64 compiler; strict VM/native 7/7 each. No new distributed or persistence guarantee.
 
 中文：Renew 延长未过期租约；必须使用当前令牌、绝对截止时间不可缩短；相同截止时间可幂等重复，不增加尝试次数。
+
+## Optional Redis-backed package
+
+The dependency-free root in-memory queue is unchanged. The independent
+[`redis/` package](redis/README.md) provides opt-in single-primary Redis
+delayed enqueue, atomic claim/fencing and ack with its own manifest and
+exact dependency lock. It is a separate package in this Git repository,
+not a second repository or a mandatory root dependency. The current code
+is not a production-complete distributed queue.

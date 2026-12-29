@@ -1,0 +1,214 @@
+// Opt-in single-primary Redis queue. All queue state is reserved namespace
+// data; no remote access occurs merely by importing this module.
+import redis;
+
+pub class Store {
+    Ok: bool;
+    Namespace: string;
+    Capacity: int32;
+    MaxAttempts: int32;
+}
+pub class Outcome {
+    Ok: bool;
+    Claimed: bool;
+    UnknownOutcome: bool;
+    Code: string;
+    Key: string;
+    Payload: string;
+    Token: string;
+    Attempts: int32;
+    ExpiresAt: int64;
+}
+fn ValidIdentifier(value:string, cap:int32) -> bool {
+    var data=value.AsBytes();
+    if (data.Len()<1 || data.Len()>cap) { return false; }
+    for i in 0..data.Len() {
+        var c=data[i];
+        if (!((c>=48&&c<=57)||(c>=65&&c<=90)||(c>=97&&c<=122)||c==45||c==95||c==58)) { return false; }
+    }
+    return true;
+}
+fn ValidStore(store:Store) -> bool {
+    return store.Ok && ValidIdentifier(store.Namespace,96) && store.Capacity>=1 && store.Capacity<=4096 && store.MaxAttempts>=1 && store.MaxAttempts<=1000;
+}
+pub fn NewStore(namespace:string, capacity:int32, maxAttempts:int32) -> Store {
+    return new Store { Ok:ValidIdentifier(namespace,96)&&capacity>=1&&capacity<=4096&&maxAttempts>=1&&maxAttempts<=1000, Namespace:namespace, Capacity:capacity, MaxAttempts:maxAttempts };
+}
+fn Result(ok:bool, code:string, uncertain:bool) -> Outcome {
+    return new Outcome { Ok:ok, Claimed:false, UnknownOutcome:uncertain, Code:code, Key:"", Payload:"", Token:"", Attempts:0, ExpiresAt:0 };
+}
+fn ParseDecimal(value:string, maximum:int64) -> int64 {
+    var data=value.AsBytes();
+    if (data.Len()<1 || data.Len()>19 || (data.Len()>1 && data[0]==48)) { return -1; }
+    var result:int64=0;
+    for i in 0..data.Len() {
+        var digit=data[i]-48;
+        if (digit<0 || digit>9 || result>(maximum-digit)/10) { return -1; }
+        result=result*10+digit;
+        if (result>maximum) { return -1; }
+    }
+    return result;
+}
+fn ValidToken(value:string) -> bool { return ParseDecimal(value,9223372036854775807)>0; }
+
+// KEYS are seven explicit reserved keys. Lua never constructs Redis keys,
+// uses Redis TIME with a nondecreasing stored observation, and gets the exact
+// int64 fencing token as a Redis string after HINCRBY (Lua numbers are not exact).
+fn Script() -> string {
+    return r#"
+local meta,payload,state,attempt,token,ready,lease=unpack(KEYS)
+local operation,capacity,max_attempts,id,data,delay,requested_token=unpack(ARGV)
+local function number(n) return string.format('%.0f',n) end
+local function corrupt() return {'corrupt'} end
+local c=redis.call('HGET',meta,'capacity')
+if not c then
+  if redis.call('EXISTS',meta,payload,state,attempt,token,ready,lease)~=0 then return corrupt() end
+  redis.call('HSET',meta,'capacity',capacity,'max_attempts',max_attempts,'token','0','last_now','0')
+elseif c~=capacity or redis.call('HGET',meta,'max_attempts')~=max_attempts then
+  return {'configuration_mismatch'}
+end
+local maximum=tonumber(max_attempts)
+local counter=redis.call('HGET',meta,'token')
+local prior=tonumber(redis.call('HGET',meta,'last_now'))
+if not counter or not string.match(counter,'^%d+$') or (#counter>1 and string.sub(counter,1,1)=='0') or
+   #counter>19 or (#counter==19 and counter>'9223372036854775807') or
+   not prior or prior<0 or prior~=math.floor(prior) then return corrupt() end
+local now_parts=redis.call('TIME')
+local now=math.max(prior,tonumber(now_parts[1])*1000+math.floor(tonumber(now_parts[2])/1000))
+if now>9007198649940991 then return corrupt() end
+redis.call('HSET',meta,'last_now',number(now))
+
+if operation=='enqueue' then
+  local previous=redis.call('HGET',payload,id)
+  if previous then
+    local status=redis.call('HGET',state,id)
+    local tries=tonumber(redis.call('HGET',attempt,id))
+    local active=redis.call('HGET',token,id)
+    local rscore=redis.call('ZSCORE',ready,id)
+    local lscore=redis.call('ZSCORE',lease,id)
+    if not tries or tries<0 or tries>maximum or tries~=math.floor(tries) then return corrupt() end
+    if status=='Ready' then
+      if not rscore or lscore or active or tries>=maximum then return corrupt() end
+    elseif status=='Leased' then
+      if rscore or not lscore or not active or tries<1 then return corrupt() end
+    elseif status=='Completed' or status=='Failed' then
+      if rscore or lscore or active then return corrupt() end
+    else return corrupt() end
+    if previous==data then return {'duplicate'} end
+    return {'conflict'}
+  end
+  if redis.call('HLEN',payload)>=tonumber(capacity) then return {'full'} end
+  if redis.call('HEXISTS',state,id)~=0 or redis.call('HEXISTS',attempt,id)~=0 or
+     redis.call('HEXISTS',token,id)~=0 or redis.call('ZSCORE',ready,id) or redis.call('ZSCORE',lease,id) then return corrupt() end
+  redis.call('HSET',payload,id,data)
+  redis.call('HSET',state,id,'Ready')
+  redis.call('HSET',attempt,id,'0')
+  redis.call('ZADD',ready,now+tonumber(delay),id)
+  return {'ok'}
+end
+
+if operation=='claim' then
+  -- Bound expiry maintenance; if more expired items remain, report that
+  -- explicitly instead of claiming out of deadline order.
+  local expired=redis.call('ZRANGEBYSCORE',lease,'-inf',now,'WITHSCORES','LIMIT',0,64)
+  for i=1,#expired,2 do
+    local key=expired[i]
+    local tries=tonumber(redis.call('HGET',attempt,key))
+    if redis.call('HGET',state,key)~='Leased' or not redis.call('HGET',token,key) or
+       not redis.call('HGET',payload,key) or not tries or tries<1 or tries>maximum or tries~=math.floor(tries) or
+       redis.call('ZSCORE',ready,key) then return corrupt() end
+  end
+  for i=1,#expired,2 do
+    local key=expired[i]
+    local tries=tonumber(redis.call('HGET',attempt,key))
+    redis.call('ZREM',lease,key)
+    redis.call('HDEL',token,key)
+    if tries>=maximum then redis.call('HSET',state,key,'Failed')
+    else
+      redis.call('HSET',state,key,'Ready')
+      redis.call('ZADD',ready,expired[i+1],key)
+    end
+  end
+  if redis.call('ZCOUNT',lease,'-inf',now)>0 then return {'maintenance'} end
+  local due=redis.call('ZRANGEBYSCORE',ready,'-inf',now,'LIMIT',0,1)
+  if #due==0 then return {'empty'} end
+  local key=due[1]
+  local tries=tonumber(redis.call('HGET',attempt,key))
+  local text=redis.call('HGET',payload,key)
+  if redis.call('HGET',state,key)~='Ready' or not text or not tries or tries<0 or
+     tries>=maximum or tries~=math.floor(tries) or redis.call('ZSCORE',lease,key) or
+     redis.call('HEXISTS',token,key)~=0 then return corrupt() end
+  local increment=redis.pcall('HINCRBY',meta,'token',1)
+  if type(increment)=='table' and increment.err then return {'token_failure'} end
+  local fence=redis.call('HGET',meta,'token')
+  if not fence then return corrupt() end
+  local expires=now+tonumber(delay)
+  redis.call('ZREM',ready,key)
+  redis.call('HSET',state,key,'Leased')
+  redis.call('HSET',attempt,key,number(tries+1))
+  redis.call('HSET',token,key,fence)
+  redis.call('ZADD',lease,expires,key)
+  return {'claimed',key,text,number(tries+1),fence,number(expires)}
+end
+
+if operation=='ack' then
+  if redis.call('HEXISTS',payload,id)==0 then return {'missing'} end
+  local expires=tonumber(redis.call('ZSCORE',lease,id))
+  if redis.call('HGET',state,id)~='Leased' or redis.call('HGET',token,id)~=requested_token or
+     not expires or expires<=now then return {'stale_lease'} end
+  redis.call('ZREM',lease,id)
+  redis.call('HDEL',token,id)
+  redis.call('HSET',state,id,'Completed')
+  return {'ok'}
+end
+return {'invalid_operation'}
+"#;
+}
+
+fn Invoke(client:redis.RedisClient, store:Store, operation:string, id:string, data:string, delay:int64, token:string) -> Outcome {
+    if (!ValidStore(store)) { return Result(false,"invalid_store",false); }
+    var ns=store.Namespace;
+    var reply=client.TryCommand(["EVAL",Script(),"7",ns+":meta",ns+":payload",ns+":state",ns+":attempt",ns+":token",ns+":ready",ns+":lease",operation,ToString(store.Capacity),ToString(store.MaxAttempts),id,data,ToString(delay),token]);
+    // Lua errors can be raised after writes. Never auto-replay ambiguous work.
+    if (!reply.Ok) { return Result(false,"redis_error",true); }
+    if (Json.Type(reply.Value)!="array" || Json.Len(reply.Value)<1 || Json.Type(Json.Get(reply.Value,"[0]"))!="string") {
+        return Result(false,"invalid_reply",true);
+    }
+    var code=Json.AsString(Json.Get(reply.Value,"[0]"));
+    if (code=="claimed") {
+        if (operation!="claim" || Json.Len(reply.Value)!=6) { return Result(false,"invalid_reply",true); }
+        for i in 1..6 {
+            if (Json.Type(Json.Get(reply.Value,"["+ToString(i)+"]"))!="string") { return Result(false,"invalid_reply",true); }
+        }
+        var key=Json.AsString(Json.Get(reply.Value,"[1]"));
+        var text=Json.AsString(Json.Get(reply.Value,"[2]"));
+        var tries=ParseDecimal(Json.AsString(Json.Get(reply.Value,"[3]")),1000);
+        var fence=Json.AsString(Json.Get(reply.Value,"[4]"));
+        var expiry=ParseDecimal(Json.AsString(Json.Get(reply.Value,"[5]")),9007199254740991);
+        if (!ValidIdentifier(key,128)||text.AsBytes().Len()>16384||tries<1||tries>store.MaxAttempts||!ValidToken(fence)||expiry<1) {
+            return Result(false,"invalid_reply",true);
+        }
+        return new Outcome { Ok:true, Claimed:true, UnknownOutcome:false, Code:"claimed", Key:key, Payload:text, Token:fence, Attempts:tries as int32, ExpiresAt:expiry };
+    }
+    if (Json.Len(reply.Value)!=1) { return Result(false,"invalid_reply",true); }
+    if ((code=="ok" && (operation=="enqueue" || operation=="ack")) ||
+        (code=="duplicate" && operation=="enqueue") ||
+        ((code=="empty" || code=="maintenance") && operation=="claim")) { return Result(true,code,false); }
+    if (((code=="full" || code=="conflict") && operation=="enqueue") ||
+        ((code=="missing" || code=="stale_lease") && operation=="ack") ||
+        code=="configuration_mismatch") { return Result(false,code,false); }
+    if (code=="corrupt" || code=="token_failure") { return Result(false,code,true); }
+    return Result(false,"invalid_reply",true);
+}
+pub fn Enqueue(client:redis.RedisClient, store:Store, key:string, payload:string, delayMs:int64) -> Outcome {
+    if (!ValidIdentifier(key,128)||payload.AsBytes().Len()>16384||delayMs<0||delayMs>604800000) { return Result(false,"invalid_job",false); }
+    return Invoke(client,store,"enqueue",key,payload,delayMs,"");
+}
+pub fn Claim(client:redis.RedisClient, store:Store, leaseMs:int64) -> Outcome {
+    if (leaseMs<1 || leaseMs>86400000) { return Result(false,"invalid_lease",false); }
+    return Invoke(client,store,"claim","","",leaseMs,"");
+}
+pub fn Ack(client:redis.RedisClient, store:Store, key:string, token:string) -> Outcome {
+    if (!ValidIdentifier(key,128)||!ValidToken(token)) { return Result(false,"invalid_ack",false); }
+    return Invoke(client,store,"ack",key,"",0,token);
+}

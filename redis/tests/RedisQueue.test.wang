@@ -1,0 +1,41 @@
+import "../src/Lib.wang" as Jobs;
+import redis;
+
+@Test
+fn QueueValidationDoesNotDispatch() {
+    var listener=Net.TcpListen("127.0.0.1:0");
+    var socket=Net.TcpConnect(Net.LocalAddr(listener));
+    var peer=Net.TcpAccept(listener);
+    Net.SetTimeout(peer,1500);
+    var client=redis.AdoptSocket(socket,4096,1000);
+    Assert(!Jobs.NewStore("unsafe space",8,2).Ok);
+    var store=Jobs.NewStore("test:jobs",8,2);
+    Assert(store.Ok);
+    AssertEq(Jobs.Enqueue(client,store,"", "test",0).Code,"invalid_job");
+    Assert(!Jobs.Enqueue(client,store,"job", "test",604800001).UnknownOutcome);
+    Assert(!Jobs.Claim(client,store,0).UnknownOutcome);
+    AssertEq(Jobs.Ack(client,store,"job","9223372036854775808").Code,"invalid_ack");
+    Assert(!Jobs.Ack(client,store,"job","01").UnknownOutcome);
+    client.Close();
+    AssertEq(Net.TcpRecv(peer,1024),"");
+    Net.Close(peer); Net.Close(listener);
+}
+@Test
+fn RedisScriptErrorIsUnknownAndNoReplay() {
+    var listener=Net.TcpListen("127.0.0.1:0");
+    var socket=Net.TcpConnect(Net.LocalAddr(listener));
+    var peer=Net.TcpAccept(listener);
+    Net.SetTimeout(peer,1500);
+    var client=redis.AdoptSocket(socket,4096,1000);
+    var store=Jobs.NewStore("test:jobs",8,2);
+    Net.TcpSend(peer,"-ERR synthetic-private-marker\r\n");
+    var error=Jobs.Enqueue(client,store,"job","synthetic-payload",0);
+    Assert(!error.Ok); Assert(error.UnknownOutcome);
+    AssertEq(error.Code,"redis_error"); AssertEq(error.Payload,"");
+    client.Close();
+    var data="";
+    while (true) { var part=Net.TcpRecv(peer,4096); if (part=="") { break; } data+=part; }
+    Assert(data.Contains("\r\n$4\r\nEVAL\r\n"));
+    AssertEq(data.Split("\r\n$4\r\nEVAL\r\n").Len(),2);
+    Net.Close(peer); Net.Close(listener);
+}

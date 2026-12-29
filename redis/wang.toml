@@ -1,0 +1,8 @@
+[package]
+name = "wang-jobs-redis"
+version = "0.1.0"
+entry = "src/Lib.wang"
+description = "Opt-in single-primary Redis-backed bounded job queue"
+
+[dependencies]
+redis = { git = "https://github.com/neko233-com/wang-redis", branch = "main" }
