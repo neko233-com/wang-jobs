@@ -9,8 +9,8 @@ description: "Use bounded single-owner job scheduling and optional Redis fenced 
 Use the exact package API, not a guessed standard-library equivalent.
 
 - Package: `wang-jobs`, manifest version `0.1.0`, entry `src/Lib.wang`.
-- Source revision: `62a7dcb2f8dec092fb6c711ae57c3af537caf548` (reviewed source, not a release tag).
-- Catalog source evidence: `62a7dcb2f8dec092fb6c711ae57c3af537caf548` (historical proof may differ from the source revision).
+- Source revision: `9e859514dd78da662d1b3683c13a58990ba053c9` (reviewed source, not a release tag).
+- Catalog source evidence: `9e859514dd78da662d1b3683c13a58990ba053c9` (historical proof may differ from the source revision).
 - Declared dependency aliases: none. Preserve a checked lock and the configured shared cache.
 - Read `wang.toml`, `src/Lib.wang`, and `README.md` before implementing a consumer; exact signatures and limitations live there. Relative imports are case-sensitive.
 - For a new consumer, the named-ref descriptor is `jobs = { git = "https://github.com/neko233-com/wang-jobs", branch = "main" }` under `[dependencies]`. Verify the resolved commit against the source you reviewed and retain its exact lock. Import with `import jobs;`. Do not silently update an existing lock.
@@ -20,6 +20,7 @@ Use the exact package API, not a guessed standard-library equivalent.
 `NewQueue`, `Enqueue`, `Dequeue`, `Renew`, `Ack`, `Nack`, `Forget`
 
 - Root package is in-memory; use current token to acknowledge, renew or retry. For opt-in distributed single-primary Redis use separate redis/ manifest and lock, read redis/README.md.
+- For redis/ use NewStoreBounded or the 5s default, ConnectLocalAuthenticated only for trusted loopback ACL, and inspect UnknownOutcome before explicit reconnect/reconciliation. Read redis/.agents/skills/wang-jobs-redis/SKILL.md; the root package remains independent.
 
 ## Boundaries
 
