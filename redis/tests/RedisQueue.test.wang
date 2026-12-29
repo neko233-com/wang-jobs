@@ -16,6 +16,9 @@ fn QueueValidationDoesNotDispatch() {
     Assert(!Jobs.Claim(client,store,0).UnknownOutcome);
     AssertEq(Jobs.Ack(client,store,"job","9223372036854775808").Code,"invalid_ack");
     Assert(!Jobs.Ack(client,store,"job","01").UnknownOutcome);
+    AssertEq(Jobs.Nack(client,store,"job","1",-1).Code,"invalid_nack");
+    AssertEq(Jobs.Renew(client,store,"job","1",0).Code,"invalid_renew");
+    AssertEq(Jobs.Forget(client,store,"unsafe key").Code,"invalid_key");
     client.Close();
     AssertEq(Net.TcpRecv(peer,1024),"");
     Net.Close(peer); Net.Close(listener);

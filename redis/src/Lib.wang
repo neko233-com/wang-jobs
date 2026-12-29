@@ -31,6 +31,7 @@ fn ValidIdentifier(value:string, cap:int32) -> bool {
 fn ValidStore(store:Store) -> bool {
     return store.Ok && ValidIdentifier(store.Namespace,96) && store.Capacity>=1 && store.Capacity<=4096 && store.MaxAttempts>=1 && store.MaxAttempts<=1000;
 }
+// @api Validate a single-primary reserved Redis queue namespace and fixed bounds. | 校验单主 Redis 队列预留命名空间和固定限额。
 pub fn NewStore(namespace:string, capacity:int32, maxAttempts:int32) -> Store {
     return new Store { Ok:ValidIdentifier(namespace,96)&&capacity>=1&&capacity<=4096&&maxAttempts>=1&&maxAttempts<=1000, Namespace:namespace, Capacity:capacity, MaxAttempts:maxAttempts };
 }
@@ -151,14 +152,40 @@ if operation=='claim' then
   return {'claimed',key,text,number(tries+1),fence,number(expires)}
 end
 
-if operation=='ack' then
+if operation=='ack' or operation=='nack' or operation=='renew' then
   if redis.call('HEXISTS',payload,id)==0 then return {'missing'} end
   local expires=tonumber(redis.call('ZSCORE',lease,id))
   if redis.call('HGET',state,id)~='Leased' or redis.call('HGET',token,id)~=requested_token or
      not expires or expires<=now then return {'stale_lease'} end
+  local tries=tonumber(redis.call('HGET',attempt,id))
+  if not tries or tries<1 or tries>maximum or tries~=math.floor(tries) or redis.call('ZSCORE',ready,id) then return corrupt() end
+  if operation=='renew' then
+    local renewed=now+tonumber(delay)
+    if renewed<expires then return {'invalid_expiry'} end
+    redis.call('ZADD',lease,renewed,id)
+    return {'renewed',number(renewed)}
+  end
   redis.call('ZREM',lease,id)
   redis.call('HDEL',token,id)
-  redis.call('HSET',state,id,'Completed')
+  if operation=='ack' then redis.call('HSET',state,id,'Completed')
+  elseif tries>=maximum then redis.call('HSET',state,id,'Failed')
+  else
+    redis.call('HSET',state,id,'Ready')
+    redis.call('ZADD',ready,now+tonumber(delay),id)
+  end
+  return {'ok'}
+end
+if operation=='forget' then
+  if redis.call('HEXISTS',payload,id)==0 then return {'missing'} end
+  local status=redis.call('HGET',state,id)
+  if status~='Completed' and status~='Failed' then
+    if status~='Ready' and status~='Leased' then return corrupt() end
+    return {'not_terminal'}
+  end
+  if redis.call('HEXISTS',token,id)~=0 or redis.call('ZSCORE',ready,id) or redis.call('ZSCORE',lease,id) then return corrupt() end
+  redis.call('HDEL',payload,id)
+  redis.call('HDEL',state,id)
+  redis.call('HDEL',attempt,id)
   return {'ok'}
 end
 return {'invalid_operation'}
@@ -190,25 +217,54 @@ fn Invoke(client:redis.RedisClient, store:Store, operation:string, id:string, da
         }
         return new Outcome { Ok:true, Claimed:true, UnknownOutcome:false, Code:"claimed", Key:key, Payload:text, Token:fence, Attempts:tries as int32, ExpiresAt:expiry };
     }
+    if (code=="renewed") {
+        if (operation!="renew" || Json.Len(reply.Value)!=2 || Json.Type(Json.Get(reply.Value,"[1]"))!="string") {
+            return Result(false,"invalid_reply",true);
+        }
+        var expiry=ParseDecimal(Json.AsString(Json.Get(reply.Value,"[1]")),9007199254740991);
+        if (expiry<1) { return Result(false,"invalid_reply",true); }
+        return new Outcome { Ok:true, Claimed:false, UnknownOutcome:false, Code:"renewed", Key:"", Payload:"", Token:"", Attempts:0, ExpiresAt:expiry };
+    }
     if (Json.Len(reply.Value)!=1) { return Result(false,"invalid_reply",true); }
-    if ((code=="ok" && (operation=="enqueue" || operation=="ack")) ||
+    if ((code=="ok" && (operation=="enqueue" || operation=="ack" || operation=="nack" || operation=="forget")) ||
         (code=="duplicate" && operation=="enqueue") ||
         ((code=="empty" || code=="maintenance") && operation=="claim")) { return Result(true,code,false); }
     if (((code=="full" || code=="conflict") && operation=="enqueue") ||
-        ((code=="missing" || code=="stale_lease") && operation=="ack") ||
+        (code=="missing" && (operation=="ack" || operation=="nack" || operation=="renew" || operation=="forget")) ||
+        (code=="stale_lease" && (operation=="ack" || operation=="nack" || operation=="renew")) ||
+        (code=="invalid_expiry" && operation=="renew") || (code=="not_terminal" && operation=="forget") ||
         code=="configuration_mismatch") { return Result(false,code,false); }
     if (code=="corrupt" || code=="token_failure") { return Result(false,code,true); }
     return Result(false,"invalid_reply",true);
 }
+// @api Atomically enqueue a delayed idempotent job; reject conflicting payloads. | 原子延迟幂等入队，拒绝相同键的冲突正文。
 pub fn Enqueue(client:redis.RedisClient, store:Store, key:string, payload:string, delayMs:int64) -> Outcome {
     if (!ValidIdentifier(key,128)||payload.AsBytes().Len()>16384||delayMs<0||delayMs>604800000) { return Result(false,"invalid_job",false); }
     return Invoke(client,store,"enqueue",key,payload,delayMs,"");
 }
+// @api Refresh bounded expired leases and claim one ready job with exact decimal fencing token. | 有界刷新过期租约，领取一个就绪任务及精确十进制 fencing 令牌。
 pub fn Claim(client:redis.RedisClient, store:Store, leaseMs:int64) -> Outcome {
     if (leaseMs<1 || leaseMs>86400000) { return Result(false,"invalid_lease",false); }
     return Invoke(client,store,"claim","","",leaseMs,"");
 }
+// @api Complete only a currently leased job with its exact unexpired token. | 仅用当前未过期的精确令牌确认任务。
 pub fn Ack(client:redis.RedisClient, store:Store, key:string, token:string) -> Outcome {
     if (!ValidIdentifier(key,128)||!ValidToken(token)) { return Result(false,"invalid_ack",false); }
     return Invoke(client,store,"ack",key,"",0,token);
+}
+
+// @api Release a current lease to delayed retry or terminal failure at the attempt limit. | 释放当前租约进入延迟重试或达到上限时终态失败。
+pub fn Nack(client:redis.RedisClient, store:Store, key:string, token:string, retryDelayMs:int64) -> Outcome {
+    if (!ValidIdentifier(key,128)||!ValidToken(token)||retryDelayMs<0||retryDelayMs>604800000) { return Result(false,"invalid_nack",false); }
+    return Invoke(client,store,"nack",key,"",retryDelayMs,token);
+}
+// @api Extend without shortening the current unexpired lease; return server expiry. | 延长当前未过期租约且不可缩短，返回服务端到期时间。
+pub fn Renew(client:redis.RedisClient, store:Store, key:string, token:string, leaseMs:int64) -> Outcome {
+    if (!ValidIdentifier(key,128)||!ValidToken(token)||leaseMs<1||leaseMs>86400000) { return Result(false,"invalid_renew",false); }
+    return Invoke(client,store,"renew",key,"",leaseMs,token);
+}
+// @api Release terminal job state and idempotency key without resetting queue token. | 释放终态任务及幂等键，不重置队列令牌。
+pub fn Forget(client:redis.RedisClient, store:Store, key:string) -> Outcome {
+    if (!ValidIdentifier(key,128)) { return Result(false,"invalid_key",false); }
+    return Invoke(client,store,"forget",key,"",0,"");
 }

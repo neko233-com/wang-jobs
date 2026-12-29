@@ -19,7 +19,7 @@ Redis server separately; importing this package does not contact a service.
 - `Enqueue(client, store, key, payload, delayMs)` is atomic and idempotent
   for the same key and payload; conflicting payload returns conflict.
   Keys 1–128 ASCII identifier bytes, UTF-8 payload ≤16 KiB, delay 0–7 days.
-  Terminal jobs retain their key and capacity in this first stage.
+  Terminal jobs retain their key and capacity until explicitly forgotten.
 - `Claim(client, store, leaseMs)` atomically refreshes at most 64 expired
   leases, then claims the earliest ready job (lexicographic key tie-break).
   If additional expired leases remain, returns `maintenance` instead of
@@ -28,7 +28,15 @@ Redis server separately; importing this package does not contact a service.
   Lease range 1 ms–24 hours. Empty queue returns `Ok=true, Claimed=false`.
 - `Ack(client, store, key, token)` succeeds only on the current unexpired
   lease token; an expired or superseded token cannot acknowledge a job.
-  No nack, renew or terminal forget yet.
+- `Nack(client, store, key, token, retryDelayMs)` requires the same current
+  unexpired lease, and schedules an explicit 0–7 day retry or terminal Failed
+  at the attempt limit. No automatic retry/backoff.
+- `Renew(client, store, key, token, leaseMs)` requires the current unexpired
+  lease, preserves token and attempts and cannot shorten the absolute expiry.
+  Returns `Code="renewed"` and the new server millisecond `ExpiresAt`.
+- `Forget(client, store, key)` removes terminal Completed/Failed entries only,
+  releasing capacity/idempotency key, without resetting the persistent token
+  counter. A newly enqueued reuse of the key receives a larger fencing token.
 
 Time comes from Redis TIME, clamped to the previously observed nondecreasing
 server milliseconds stored in meta. No claim of clock synchronization after
@@ -71,3 +79,35 @@ acceptance. Test process and scratch removed.
 中文：同仓库可选 Redis 子模块；根包仍无依赖。真实本机 Redis 双客户端
 竞争唯一领取、延迟任务、幂等键、租约超时、陈旧令牌、重试上限和超过 2^53
 的精确 fencing 已验证。不等于集群高可用、崩溃持久化、分布式共识或 exactly-once。
+
+## Lifecycle and multi-module receipt (2026-12-29)
+
+The public initial subpackage stage
+[26913afa6eddbb5e1948a060f8a24b32a8d60e8f](https://github.com/neko233-com/wang-jobs/commit/26913afa6eddbb5e1948a060f8a24b32a8d60e8f)
+was installed in an independent temporary consumer using:
+
+```toml
+[dependencies]
+jobs = { git_package = { origin = "https://github.com/neko233-com/wang-jobs", branch = "main", subdir = "redis" } }
+```
+
+With `wang get . --install jobs --commit <reviewed full commit>`, the actual
+initial public commit generated a v3 lock for subdir redis at that exact SHA
+and transitive Wang Redis root dependency at
+[c9b0811202bae01f45d86691a7221a3214296a75](https://github.com/neko233-com/wang-redis/commit/c9b0811202bae01f45d86691a7221a3214296a75).
+Strict single-owner check, VM and standalone native AOT consumer passed.
+Temporary app removed; reusable exact dependency cache retained. The newer
+lifecycle APIs require the reviewed commit containing this stage.
+
+Child package and integration strict ownership check passed; local strict
+VM/native tests 2/2 each. Both `JobsRedis.wang` and `LifecycleRedis.wang`
+passed VM and standalone native AOT in another disposable PID-verified
+Redis 8.0.2 instance (16 MiB/no persistence/loopback). Two distinct clients
+verified current-vs-stale renew/Nack, non-shrinking renewed expiry, delayed
+retry and attempt exhaustion, terminal-only Forget releasing full capacity,
+key reuse with a strictly larger fencing token and expired lease rejection.
+Process and scratch removed. No cluster, cross-primary, crash persistence,
+consensus, real external service or platform-complete guarantee.
+
+[Generated bilingual API HTML](docs/API.html) covers all seven exported
+functions. Regenerate inside this subpackage with `wang run tools/GenerateApi.wang`.

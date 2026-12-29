@@ -45,7 +45,7 @@ Wang 1.0.9 macOS arm64: 5 VM and 5 native tests verified. The example uses the r
 
 The dependency-free root in-memory queue is unchanged. The independent
 [`redis/` package](redis/README.md) provides opt-in single-primary Redis
-delayed enqueue, atomic claim/fencing and ack with its own manifest and
+delayed enqueue, atomic claim/fencing, ack/nack, renew and terminal forget with its own manifest and
 exact dependency lock. It is a separate package in this Git repository,
 not a second repository or a mandatory root dependency. The current code
 is not a production-complete distributed queue.
