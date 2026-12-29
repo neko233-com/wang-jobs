@@ -2,7 +2,7 @@
 
 Single-primary Redis-backed jobs, independent of the root in-memory
 `wang-jobs` package. Own manifest and exact lock for
-[wang-redis c9b0811](https://github.com/neko233-com/wang-redis/commit/c9b0811202bae01f45d86691a7221a3214296a75).
+[wang-redis 47ee104](https://github.com/neko233-com/wang-redis/commit/47ee104c1d51f4fd50249f9159a7f01f062367e6).
 No dependency is added to the root package.
 
 ## Contract
@@ -15,7 +15,7 @@ token, ready and lease. Do not manipulate these keys, evict them, reset
 the meta token or use a shared unrelated namespace. Configure and operate the
 Redis server separately; importing this package does not contact a service.
 
-- `NewStore(namespace, capacity, maxAttempts)` validates policy locally.
+- `NewStore(namespace, capacity, maxAttempts)` validates policy locally and uses a 5-second script dispatch deadline. `NewStoreBounded(namespace, capacity, maxAttempts, timeoutMs)` chooses 1–60,000 ms. Use a separate idle single-owner Redis connection with explicit trusted localhost `redis.ConnectLocalAuthenticated` where authentication is required.
 - `Enqueue(client, store, key, payload, delayMs)` is atomic and idempotent
   for the same key and payload; conflicting payload returns conflict.
   Keys 1–128 ASCII identifier bytes, UTF-8 payload ≤16 KiB, delay 0–7 days.
@@ -46,13 +46,11 @@ rounding. Invalid or missing metadata fails closed; the counter cannot wrap
 or reset silently. Callers must enforce monotonic fencing at their downstream
 resource; tokens do not provide authentication.
 
-All server operations use single-primary atomic Lua scripts with explicit
-keys. Redis script errors do **not** roll back writes. `UnknownOutcome=true`
-on transport/server-script/malformed reply or detected corruption; do not
-replay unknown writes automatically. Only the caller can reconcile outcomes.
+All server operations use a single reviewed fixed Lua script in the exact pinned Redis package, with seven explicit scoped keys and six allowlisted operations. Requests and replies are bounded to 64 KiB; one dispatch deadline is not reset on each I/O. Redis script errors do **not** roll back writes. `UnknownOutcome=true`
+on transport/server-script/malformed reply or detected corruption after attempted dispatch; the owner closes. Local prevalidation or already closed owner returns a known failure without sending. Never replay unknown writes automatically. Only the caller can reconcile outcomes.
 This package does not implement a quorum lock, cluster/failover management,
 durable broker delivery, persistence configuration, exactly-once semantics,
-automatic reconnect, authentication/TLS or crash-recovery verification.
+automatic reconnect, remote/TLS authentication or crash-recovery verification. Trusted loopback ACL auth is available through the pinned Redis client.
 Backing data survives across clients on the same running Redis service;
 crash durability depends on the deployment, not this API.
 
@@ -109,5 +107,13 @@ key reuse with a strictly larger fencing token and expired lease rejection.
 Process and scratch removed. No cluster, cross-primary, crash persistence,
 consensus, real external service or platform-complete guarantee.
 
-[Generated bilingual API HTML](docs/API.html) covers all seven exported
+[Generated bilingual API HTML](docs/API.html) covers all eight exported
 functions. Regenerate inside this subpackage with `wang run tools/GenerateApi.wang`.
+
+## Bounded authenticated queue transport
+
+The script was moved once into the Redis package's private fixed `TryJobOperation` bridge; it is not client-supplied and no arbitrary EVAL endpoint was added. This child retains typed queue/lease policy and operation-specific shape checking. Exact lock points to `47ee104c1d51f4fd50249f9159a7f01f062367e6`. A closed session or invalid store is known predispatch failure; timeout, server script error and corrupt/malformed response close the owner and are uncertain. Explicit new session only; no retry guarantee.
+
+Actual strict owner check and focused VM/native tests 3/3 each (including one bounded deadline, no replay, closed classification). `integration/RunBoundedAclJobs.sh` verifies disposable PID-checked local Redis 8.0.2 ACL process (16 MiB/no persistence/loopback), VM/native: two concurrent separately authenticated claim workers exactly one wins, >2^53 precise fencing token, stale lease/renew/Nack/Forget and delayed expiry, wrong password and ACL denied namespace close with redacted unknown outcome. Synthetic credentials, process and scratch removed. Compiler SHA-256 `79251bf5f36cb1ff54f16182f518d38103c456a23763c7a124bf640db4c7e2b2`. No service/cluster failure durability or platform-complete claim.
+
+中文：固定脚本、有界期限、精确 ACL 和租约 fencing，真实本机双客户端争抢；发生未知结果直接关闭连接，绝不自动重放。

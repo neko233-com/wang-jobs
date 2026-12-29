@@ -42,3 +42,17 @@ fn RedisScriptErrorIsUnknownAndNoReplay() {
     AssertEq(data.Split("\r\n$4\r\nEVAL\r\n").Len(),2);
     Net.Close(peer); Net.Close(listener);
 }
+
+@Test
+fn QueueDeadlineAndClosedClassification() {
+    const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener);
+    Net.SetTimeout(peer,1000); const client=redis.AdoptSocket(socket,65536,1000);
+    Assert(!Jobs.NewStoreBounded("fixture:jobs",8,2,0).Ok);
+    Assert(!Jobs.NewStoreBounded("fixture:jobs",8,2,60001).Ok);
+    const store=Jobs.NewStoreBounded("fixture:jobs",8,2,30); Assert(store.Ok);
+    const before=Time.NowUs(); const timed=Jobs.Claim(client,store,1000);
+    Assert(!timed.Ok && timed.UnknownOutcome); AssertEq(timed.Code,"timeout"); Assert(Time.NowUs()-before<500000);
+    const closed=Jobs.Claim(client,store,1000); Assert(!closed.Ok && !closed.UnknownOutcome); AssertEq(closed.Code,"connection_closed");
+    var wire=""; while (true) { const part=Net.TcpRecv(peer,4096); if (part=="") { break; } wire+=part; }
+    AssertEq(wire.Split("\r\n$4\r\nEVAL\r\n").Len(),2); client.Close(); Net.Close(peer); Net.Close(listener);
+}

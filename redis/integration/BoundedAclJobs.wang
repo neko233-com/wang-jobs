@@ -1,0 +1,77 @@
+// Exact disposable Redis fixture port and unique namespace only.
+import "../src/Lib.wang" as Jobs;
+import redis;
+fn Racer(endpoint:string,password:string,ns:string,output:Channel<string>) {
+    const opened=redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,65536);
+    if (!opened.Ok) { output.Send("auth_failed"); return; }
+    const client=opened.Client; const store=Jobs.NewStoreBounded(ns,2,2,1000);
+    const result=Jobs.Claim(client,store,3000);
+    if (result.Claimed) { output.Send("claimed:"+result.Token); } else { output.Send(result.Code); }
+    client.Close();
+}
+fn main() {
+    const args=Os.Args(); AssertEq(args.Len(),4);
+    const endpoint=args[0]; const user=args[1]; AssertEq(user,"fixture"); const password=args[2]; const ns=args[3];
+    const wrong=redis.ConnectLocalAuthenticated(endpoint,user,password+"wrong",1000,65536); Assert(!wrong.Ok);
+    const opened=redis.ConnectLocalAuthenticated(endpoint,user,password,1000,65536); Assert(opened.Ok);
+    const other=redis.ConnectLocalAuthenticated(endpoint,user,password,1000,65536); Assert(other.Ok);
+    const first=opened.Client; const second=other.Client;
+    const store=Jobs.NewStoreBounded(ns,1,2,1000);
+    Assert(Jobs.Enqueue(first,store,"job","payload",0).Ok);
+    AssertEq(Jobs.Forget(second,store,"job").Code,"not_terminal");
+    var leased=Jobs.Claim(first,store,500);
+    Assert(leased.Claimed);
+    AssertEq(Jobs.Renew(second,store,"job","999",1000).Code,"stale_lease");
+    AssertEq(Jobs.Renew(first,store,"job",leased.Token,1).Code,"invalid_expiry");
+    var renewed=Jobs.Renew(first,store,"job",leased.Token,2000);
+    Assert(renewed.Ok); AssertEq(renewed.Code,"renewed");
+    Assert(renewed.ExpiresAt>leased.ExpiresAt);
+    Time.SleepMs(600);
+    AssertEq(Jobs.Claim(second,store,1000).Code,"empty");
+    Assert(Jobs.Nack(first,store,"job",leased.Token,500).Ok);
+    AssertEq(Jobs.Claim(second,store,1000).Code,"empty");
+    Time.SleepMs(600);
+    var retry=Jobs.Claim(second,store,1000);
+    Assert(retry.Claimed); AssertEq(retry.Attempts,2); Assert(retry.Token!=leased.Token);
+    AssertEq(Jobs.Nack(first,store,"job",leased.Token,0).Code,"stale_lease");
+    Assert(Jobs.Nack(second,store,"job",retry.Token,0).Ok);
+    AssertEq(first.Hget(ns+":state","job"),"Failed");
+    AssertEq(Jobs.Enqueue(first,store,"other","p",0).Code,"full");
+    Assert(Jobs.Forget(first,store,"job").Ok);
+    AssertEq(Jobs.Forget(first,store,"job").Code,"missing");
+    Assert(Jobs.Enqueue(second,store,"job","new-payload",0).Ok);
+    var again=Jobs.Claim(first,store,1000);
+    Assert(again.Claimed); AssertEq(again.Attempts,1);
+    Assert(ParseI64(again.Token)>ParseI64(retry.Token));
+    AssertEq(Jobs.Ack(second,store,"job",retry.Token).Code,"stale_lease");
+    Assert(Jobs.Ack(first,store,"job",again.Token).Ok);
+    Assert(Jobs.Forget(second,store,"job").Ok);
+    Assert(Jobs.Enqueue(first,store,"other","p",0).Ok);
+    var expired=Jobs.Claim(first,store,50);
+    Assert(expired.Claimed); Time.SleepMs(100);
+    AssertEq(Jobs.Renew(first,store,"other",expired.Token,2000).Code,"stale_lease");
+    AssertEq(Jobs.Ack(first,store,"other",expired.Token).Code,"stale_lease");
+    var replacement=Jobs.Claim(second,store,1000);
+    Assert(replacement.Claimed); AssertEq(replacement.Attempts,2);
+    Assert(Jobs.Ack(second,store,"other",replacement.Token).Ok);
+    const raceNs=ns+":race"; const raceStore=Jobs.NewStoreBounded(raceNs,2,2,1000);
+    Assert(Jobs.Enqueue(first,raceStore,"race","茶",0).Ok);
+    AssertEq(Jobs.Enqueue(first,raceStore,"race","茶",0).Code,"duplicate");
+    const results:Channel<string> =Channel.Create(2);
+    wang func Racer(endpoint,password,raceNs,results);
+    wang func Racer(endpoint,password,raceNs,results);
+    const a=results.Receive(); const b=results.Receive();
+    Assert((a.StartsWith("claimed:")&&b=="empty")||(b.StartsWith("claimed:")&&a=="empty"));
+    var winner=a; if (!winner.StartsWith("claimed:")) { winner=b; }
+    Assert(Jobs.Ack(first,raceStore,"race",winner.Substr(8,winner.Len()-8)).Ok);
+    Assert(Jobs.Forget(first,raceStore,"race").Ok);
+    first.Hset(raceNs+":meta","token","9007199254740992");
+    Assert(Jobs.Enqueue(first,raceStore,"wide","wide",0).Ok);
+    const wide=Jobs.Claim(first,raceStore,1000); AssertEq(wide.Token,"9007199254740993");
+    Assert(Jobs.Ack(first,raceStore,"wide",wide.Token).Ok);
+    const denied=Jobs.Enqueue(second,Jobs.NewStoreBounded("outside",1,2,1000),"job","p",0);
+    Assert(!denied.Ok && denied.UnknownOutcome); AssertEq(denied.Code,"redis_error");
+    const closed=Jobs.Claim(second,store,1000); Assert(!closed.Ok && !closed.UnknownOutcome); AssertEq(closed.Code,"connection_closed");
+    first.Close(); second.Close();
+    Io.Println("Redis jobs renewal, negative acknowledgement and terminal reuse passed");
+}
