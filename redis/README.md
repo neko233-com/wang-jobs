@@ -118,4 +118,20 @@ Actual strict owner check and focused VM/native tests 3/3 each (including one bo
 
 中文：固定脚本、有界期限、精确 ACL 和租约 fencing，真实本机双客户端争抢；发生未知结果直接关闭连接，绝不自动重放。
 
-Cold independent application acquisition note: a fresh empty Wang cache fails exact child install with `E_GIT_PACKAGE_PATH` for its external Redis root dependency. Existing checked child lock/consumer and ACL integration remain verified; no cold transitive install claim for this revision until the resolver supports explicit exact acquisition of that root snapshot.
+Historical cold independent application acquisition limitation (before Wang resolver cc71171a): a fresh empty Wang cache failed single-alias exact child install with `E_GIT_PACKAGE_PATH` for its external Redis root dependency. Existing checked child lock/consumer and ACL integration remain verified; that historical single-alias proof did not establish cold transitive acquisition.
+
+## Cold exact consumer acceptance (Wang cc71171a)
+
+With Wang mixed root/member resolver [cc71171a](https://github.com/neko233-com/wang-mig/commit/cc71171adb70e51e4884b80b819492a25d040357), declare both reviewed sources as direct aliases:
+
+```toml
+[dependencies]
+jobs = { git_package = { origin = "https://github.com/neko233-com/wang-jobs", branch = "main", subdir = "redis" } }
+redis = { git = "https://github.com/neko233-com/wang-redis", branch = "main" }
+```
+
+```sh
+wang get . --install jobs --commit e6f7a6f77324f8c33e2cec25bd002d240b1d9d77 --install redis --commit 47ee104c1d51f4fd50249f9159a7f01f062367e6 --reachable
+```
+
+Actual fresh separate application/cache acquired both exact snapshots, v3 lock SHA256 `d747927336d1cc04a387840283dd35dba451395aa6f02ce311dbb60f36ba5cc1`, then with Git transport disabled strict ownership check (4 modules / 140 functions / 25 structs), native AOT and actual VM/native ACL Redis 8.0.2 lease lifecycle incl. concurrent claim passed. Final compiler SHA256 `0cf58e4e6eaface4b2efcdf5170d82c671f40d6db3d50ecd458b576900914248`. Both exact sources explicitly named, old commits verified reachable from named branches; no automatic transitive network, silent repin, private remote or all-platform claim. Separate temporary application/cache and disposable Redis process removed. Root package remains independent.
