@@ -8,15 +8,161 @@ class Job {
     Token: int64;
     AvailableAt: int64;
     ExpiresAt: int64;
+    fn refresh(maxAttempts: int32, now: int64) {
+        if (self.State != "Leased" || now < self.ExpiresAt) { return; }
+        var due = self.ExpiresAt;
+        self.Token = 0;
+        self.ExpiresAt = 0;
+        if (self.Attempts >= maxAttempts) { self.State = "Failed"; }
+        else { self.State = "Ready"; self.AvailableAt = due; }
+    }
+    fn lease(token:int64,expiresAt:int64){self.State="Leased";self.Attempts+=1;self.Token=token;self.ExpiresAt=expiresAt;}
+    fn renew(expiresAt:int64){self.ExpiresAt=expiresAt;}
+    fn complete(){self.State="Completed";self.Token=0;self.ExpiresAt=0;}
+    fn retry(maxAttempts:int32,retryAt:int64){
+        self.Token=0;self.ExpiresAt=0;
+        if(self.Attempts>=maxAttempts){self.State="Failed";}
+        else{self.State="Ready";self.AvailableAt=retryAt;}
+    }
 }
 
 pub class Queue {
     readonly Ok: bool;
     readonly Capacity: int32;
     readonly MaxAttempts: int32;
-    LastNow: int64;
-    NextToken: int64;
-    Items: List<Job>;
+    private LastNow: int64;
+    private NextToken: int64;
+    private Items: List<Job>;
+    fn advanceClock(now: int64) -> string {
+        if (!self.Ok) { return "invalid_queue"; }
+        if (now < self.LastNow) { return "clock_regression"; }
+        self.LastNow = now;
+        return "";
+    }
+
+    fn find(key: string) -> int32 {
+        var index: int32 = 0;
+        while (index < self.Items.Len()) {
+            if (self.Items.Get(index).Key == key) { return index; }
+            index += 1;
+        }
+        return -1;
+    }
+
+
+    // @api Insert an idempotent job with absolute availability. | 按绝对可执行时间幂等入队。
+    pub fn Enqueue(key: string, payload: string, availableAt: int64, now: int64) -> Outcome {
+        var code = self.advanceClock(now);
+        if (code != "") { return Reply(false, code); }
+        if (key.Len() == 0 || key.Len() > 128 || payload.Len() > 16384) { return Reply(false, "invalid_job"); }
+        var index = self.find(key);
+        if (index >= 0) {
+            var existing = self.Items.Get(index);
+            if (existing.Payload != payload) { return Reply(false, "conflict"); }
+            return Reply(true, "duplicate");
+        }
+        if (availableAt < now) { return Reply(false, "invalid_due"); }
+        if (self.Items.Len() >= self.Capacity) { return Reply(false, "full"); }
+        self.Items.Push(new Job { Key: key, Payload: payload, State: "Ready", Attempts: 0, Token: 0, AvailableAt: availableAt, ExpiresAt: 0 });
+        return Reply(true, "");
+    }
+
+    // Choose earliest availability, insertion order for ties. Expired leases
+    // become ready at the old expiry, consuming the already-started attempt.
+    // @api Lease the earliest ready job until the exclusive expiry. | 获取最早可执行任务，租约截止时间不包含端点。
+    pub fn Dequeue(now: int64, expiresAt: int64) -> JobResult {
+        var code = self.advanceClock(now);
+        if (code != "") { return NoJob(code); }
+        if (expiresAt <= now) { return NoJob("invalid_expiry"); }
+        var index: int32 = 0;
+        var chosen: int32 = -1;
+        while (index < self.Items.Len()) {
+            var job = self.Items.Get(index);
+            job.refresh(self.MaxAttempts, now);
+            if (job.State == "Ready" && job.AvailableAt <= now) {
+                if (chosen < 0) { chosen = index; }
+                else if (job.AvailableAt < self.Items.Get(chosen).AvailableAt) { chosen = index; }
+            }
+            index += 1;
+        }
+        if (chosen < 0) { return NoJob("empty"); }
+        if (self.NextToken == 9223372036854775807) { return NoJob("token_exhausted"); }
+        var job = self.Items.Get(chosen);
+        self.NextToken += 1;
+        job.lease(self.NextToken, expiresAt);
+        return Snapshot(job);
+    }
+
+    fn leaseCode(key: string, token: int64, now: int64) -> string {
+        var index = self.find(key);
+        if (index < 0) { return "missing"; }
+        var job = self.Items.Get(index);
+        job.refresh(self.MaxAttempts, now);
+        if (token <= 0 || job.State != "Leased" || job.Token != token) { return "stale_lease"; }
+        return "";
+    }
+
+    // @api Extend the current unexpired lease without consuming an attempt. | 延长当前未过期租约，不增加任务尝试次数。
+    pub fn Renew(key: string, token: int64, now: int64, expiresAt: int64) -> Outcome {
+        var code = self.advanceClock(now);
+        if (code != "") { return Reply(false, code); }
+        if (expiresAt <= now) { return Reply(false, "invalid_expiry"); }
+        code = self.leaseCode(key, token, now);
+        if (code != "") { return Reply(false, code); }
+        var job = self.Items.Get(self.find(key));
+        if (expiresAt < job.ExpiresAt) { return Reply(false, "invalid_expiry"); }
+        job.renew(expiresAt);
+        return Reply(true, "");
+    }
+
+    // @api Complete a job only with its current unexpired token. | 仅用当前未过期令牌确认完成。
+    pub fn Ack(key: string, token: int64, now: int64) -> Outcome {
+        var code = self.advanceClock(now);
+        if (code != "") { return Reply(false, code); }
+        code = self.leaseCode(key, token, now);
+        if (code != "") { return Reply(false, code); }
+        var job = self.Items.Get(self.find(key));
+        job.complete();
+        return Reply(true, "");
+    }
+
+    // @api Schedule a retry or terminal failure at the attempt limit. | 安排重试，达到尝试次数上限则终止失败。
+    pub fn Nack(key: string, token: int64, now: int64, retryAt: int64) -> Outcome {
+        var code = self.advanceClock(now);
+        if (code != "") { return Reply(false, code); }
+        if (retryAt < now) { return Reply(false, "invalid_due"); }
+        code = self.leaseCode(key, token, now);
+        if (code != "") { return Reply(false, code); }
+        var job = self.Items.Get(self.find(key));
+        job.retry(self.MaxAttempts,retryAt);
+        return Reply(true, "");
+    }
+
+    // @api Refresh expiry and return a detached job snapshot. | 刷新租约过期状态并返回独立任务快照。
+    pub fn Inspect(key: string, now: int64) -> JobResult {
+        var code = self.advanceClock(now);
+        if (code != "") { return NoJob(code); }
+        var index = self.find(key);
+        if (index < 0) { return NoJob("missing"); }
+        var job = self.Items.Get(index);
+        job.refresh(self.MaxAttempts, now);
+        return Snapshot(job);
+    }
+
+    // Terminal entries reserve capacity and the idempotency key until explicitly
+    // forgotten. A new job with the same key receives a new queue-wide token.
+    // @api Remove a terminal job and release its idempotency key. | 移除终态任务并释放幂等键。
+    pub fn Forget(key: string, now: int64) -> Outcome {
+        var code = self.advanceClock(now);
+        if (code != "") { return Reply(false, code); }
+        var index = self.find(key);
+        if (index < 0) { return Reply(false, "missing"); }
+        var job = self.Items.Get(index);
+        job.refresh(self.MaxAttempts, now);
+        if (job.State != "Completed" && job.State != "Failed") { return Reply(false, "not_terminal"); }
+        self.Items.RemoveAt(index);
+        return Reply(true, "");
+    }
 }
 
 pub class Outcome {
@@ -54,155 +200,17 @@ fn Snapshot(job: Job) -> JobResult {
     return new JobResult { Ok: true, Code: "", Key: job.Key, Payload: job.Payload, State: job.State, Attempts: job.Attempts, Token: job.Token, AvailableAt: job.AvailableAt, ExpiresAt: job.ExpiresAt };
 }
 
-fn AdvanceClock(queue: Queue, now: int64) -> string {
-    if (!queue.Ok) { return "invalid_queue"; }
-    if (now < queue.LastNow) { return "clock_regression"; }
-    queue.LastNow = now;
-    return "";
-}
-
-fn Find(queue: Queue, key: string) -> int32 {
-    var index: int32 = 0;
-    while (index < queue.Items.Len()) {
-        if (queue.Items.Get(index).Key == key) { return index; }
-        index += 1;
-    }
-    return -1;
-}
-
-fn Refresh(queue: Queue, job: Job, now: int64) {
-    if (job.State != "Leased" || now < job.ExpiresAt) { return; }
-    var due = job.ExpiresAt;
-    job.Token = 0;
-    job.ExpiresAt = 0;
-    if (job.Attempts >= queue.MaxAttempts) { job.State = "Failed"; }
-    else { job.State = "Ready"; job.AvailableAt = due; }
-}
-
 // @api Insert an idempotent job with absolute availability. | 按绝对可执行时间幂等入队。
-pub fn Enqueue(queue: Queue, key: string, payload: string, availableAt: int64, now: int64) -> Outcome {
-    var code = AdvanceClock(queue, now);
-    if (code != "") { return Reply(false, code); }
-    if (key.Len() == 0 || key.Len() > 128 || payload.Len() > 16384) { return Reply(false, "invalid_job"); }
-    var index = Find(queue, key);
-    if (index >= 0) {
-        var existing = queue.Items.Get(index);
-        if (existing.Payload != payload) { return Reply(false, "conflict"); }
-        return Reply(true, "duplicate");
-    }
-    if (availableAt < now) { return Reply(false, "invalid_due"); }
-    if (queue.Items.Len() >= queue.Capacity) { return Reply(false, "full"); }
-    queue.Items.Push(new Job { Key: key, Payload: payload, State: "Ready", Attempts: 0, Token: 0, AvailableAt: availableAt, ExpiresAt: 0 });
-    return Reply(true, "");
-}
-
-// Choose earliest availability, insertion order for ties. Expired leases
-// become ready at the old expiry, consuming the already-started attempt.
+pub fn Enqueue(queue: Queue, key: string, payload: string, availableAt: int64, now: int64) -> Outcome { return queue.Enqueue(key, payload, availableAt, now); }
 // @api Lease the earliest ready job until the exclusive expiry. | 获取最早可执行任务，租约截止时间不包含端点。
-pub fn Dequeue(queue: Queue, now: int64, expiresAt: int64) -> JobResult {
-    var code = AdvanceClock(queue, now);
-    if (code != "") { return NoJob(code); }
-    if (expiresAt <= now) { return NoJob("invalid_expiry"); }
-    var index: int32 = 0;
-    var chosen: int32 = -1;
-    while (index < queue.Items.Len()) {
-        var job = queue.Items.Get(index);
-        Refresh(queue, job, now);
-        if (job.State == "Ready" && job.AvailableAt <= now) {
-            if (chosen < 0) { chosen = index; }
-            else if (job.AvailableAt < queue.Items.Get(chosen).AvailableAt) { chosen = index; }
-        }
-        index += 1;
-    }
-    if (chosen < 0) { return NoJob("empty"); }
-    if (queue.NextToken == 9223372036854775807) { return NoJob("token_exhausted"); }
-    var job = queue.Items.Get(chosen);
-    queue.NextToken += 1;
-    job.State = "Leased";
-    job.Attempts += 1;
-    job.Token = queue.NextToken;
-    job.ExpiresAt = expiresAt;
-    return Snapshot(job);
-}
-
-fn LeaseCode(queue: Queue, key: string, token: int64, now: int64) -> string {
-    var index = Find(queue, key);
-    if (index < 0) { return "missing"; }
-    var job = queue.Items.Get(index);
-    Refresh(queue, job, now);
-    if (token <= 0 || job.State != "Leased" || job.Token != token) { return "stale_lease"; }
-    return "";
-}
-
+pub fn Dequeue(queue: Queue, now: int64, expiresAt: int64) -> JobResult { return queue.Dequeue(now, expiresAt); }
 // @api Extend the current unexpired lease without consuming an attempt. | 延长当前未过期租约，不增加任务尝试次数。
-pub fn Renew(queue: Queue, key: string, token: int64, now: int64, expiresAt: int64) -> Outcome {
-    var code = AdvanceClock(queue, now);
-    if (code != "") { return Reply(false, code); }
-    if (expiresAt <= now) { return Reply(false, "invalid_expiry"); }
-    code = LeaseCode(queue, key, token, now);
-    if (code != "") { return Reply(false, code); }
-    var job = queue.Items.Get(Find(queue, key));
-    if (expiresAt < job.ExpiresAt) { return Reply(false, "invalid_expiry"); }
-    job.ExpiresAt = expiresAt;
-    return Reply(true, "");
-}
-
+pub fn Renew(queue: Queue, key: string, token: int64, now: int64, expiresAt: int64) -> Outcome { return queue.Renew(key, token, now, expiresAt); }
 // @api Complete a job only with its current unexpired token. | 仅用当前未过期令牌确认完成。
-pub fn Ack(queue: Queue, key: string, token: int64, now: int64) -> Outcome {
-    var code = AdvanceClock(queue, now);
-    if (code != "") { return Reply(false, code); }
-    code = LeaseCode(queue, key, token, now);
-    if (code != "") { return Reply(false, code); }
-    var job = queue.Items.Get(Find(queue, key));
-    job.State = "Completed";
-    job.Token = 0;
-    job.ExpiresAt = 0;
-    return Reply(true, "");
-}
-
+pub fn Ack(queue: Queue, key: string, token: int64, now: int64) -> Outcome { return queue.Ack(key, token, now); }
 // @api Schedule a retry or terminal failure at the attempt limit. | 安排重试，达到尝试次数上限则终止失败。
-pub fn Nack(queue: Queue, key: string, token: int64, now: int64, retryAt: int64) -> Outcome {
-    var code = AdvanceClock(queue, now);
-    if (code != "") { return Reply(false, code); }
-    if (retryAt < now) { return Reply(false, "invalid_due"); }
-    code = LeaseCode(queue, key, token, now);
-    if (code != "") { return Reply(false, code); }
-    var job = queue.Items.Get(Find(queue, key));
-    job.Token = 0;
-    job.ExpiresAt = 0;
-    if (job.Attempts >= queue.MaxAttempts) { job.State = "Failed"; }
-    else { job.State = "Ready"; job.AvailableAt = retryAt; }
-    return Reply(true, "");
-}
-
+pub fn Nack(queue: Queue, key: string, token: int64, now: int64, retryAt: int64) -> Outcome { return queue.Nack(key, token, now, retryAt); }
 // @api Refresh expiry and return a detached job snapshot. | 刷新租约过期状态并返回独立任务快照。
-pub fn Inspect(queue: Queue, key: string, now: int64) -> JobResult {
-    var code = AdvanceClock(queue, now);
-    if (code != "") { return NoJob(code); }
-    var index = Find(queue, key);
-    if (index < 0) { return NoJob("missing"); }
-    var job = queue.Items.Get(index);
-    Refresh(queue, job, now);
-    return Snapshot(job);
-}
-
-// Terminal entries reserve capacity and the idempotency key until explicitly
-// forgotten. A new job with the same key receives a new queue-wide token.
+pub fn Inspect(queue: Queue, key: string, now: int64) -> JobResult { return queue.Inspect(key, now); }
 // @api Remove a terminal job and release its idempotency key. | 移除终态任务并释放幂等键。
-pub fn Forget(queue: Queue, key: string, now: int64) -> Outcome {
-    var code = AdvanceClock(queue, now);
-    if (code != "") { return Reply(false, code); }
-    var index = Find(queue, key);
-    if (index < 0) { return Reply(false, "missing"); }
-    var job = queue.Items.Get(index);
-    Refresh(queue, job, now);
-    if (job.State != "Completed" && job.State != "Failed") { return Reply(false, "not_terminal"); }
-    var replacement: List<Job> = List.New();
-    var cursor: int32 = 0;
-    while (cursor < queue.Items.Len()) {
-        if (cursor != index) { replacement.Push(queue.Items.Get(cursor)); }
-        cursor += 1;
-    }
-    queue.Items = replacement;
-    return Reply(true, "");
-}
+pub fn Forget(queue: Queue, key: string, now: int64) -> Outcome { return queue.Forget(key, now); }
