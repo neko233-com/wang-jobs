@@ -139,3 +139,7 @@ Actual fresh separate application/cache acquired both exact snapshots, v3 lock S
 ## Current canonical graph
 
 Use `JobsRedis` (subdir `redis`) and `Redis` package aliases. The old lowercase examples and 47ee104 historical pins above are historical receipts only, not instructions for the canonical compiler. Current exact Redis pin 12e245c2157366ceee25e6de001748e82aaf1411; generated v3 lock SHA-256 67880c111dfa2cca80032cd164474bcc530203d2b1222d75e2b47bee28aae5a5. CWANG=0 Mac primary development compiler b7c9c8a64b3e: strict 3 modules/203 functions/34 structs, ownership clean; local synthetic VM 3/3 for prevalidation, deadline and unknown no replay. Eight API articles regenerated from an isolated ordinary project entry for GenerateApi; no new live Redis or native acceptance claim.
+
+## Exact canonical installed source receipt
+
+Exact public source cac8c4058909c50eddc6a6c057481ce2a3b51509 and Redis12e245c two-row canonical v3 lock 4bdcb8ac1bb227baf2b97b5feabecb74c41f0f6223ad032ebd94b408e5ee1073 strict retirement19f2689 4/204/34 ownership clean and unchanged lock, Git-only PATH/network denied after acquisition. No live DB contact.
