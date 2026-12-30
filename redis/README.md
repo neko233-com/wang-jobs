@@ -2,7 +2,7 @@
 
 Single-primary Redis-backed jobs, independent of the root in-memory
 `wang-jobs` package. Own manifest and exact lock for
-[wang-redis 47ee104](https://github.com/neko233-com/wang-redis/commit/47ee104c1d51f4fd50249f9159a7f01f062367e6).
+[wang-redis 12e245c](https://github.com/neko233-com/wang-redis/commit/12e245c2157366ceee25e6de001748e82aaf1411).
 No dependency is added to the root package.
 
 ## Contract
@@ -15,7 +15,7 @@ token, ready and lease. Do not manipulate these keys, evict them, reset
 the meta token or use a shared unrelated namespace. Configure and operate the
 Redis server separately; importing this package does not contact a service.
 
-- `NewStore(namespace, capacity, maxAttempts)` validates policy locally and uses a 5-second script dispatch deadline. `NewStoreBounded(namespace, capacity, maxAttempts, timeoutMs)` chooses 1–60,000 ms. Use a separate idle single-owner Redis connection with explicit trusted localhost `redis.ConnectLocalAuthenticated` where authentication is required.
+- `NewStore(namespace, capacity, maxAttempts)` validates policy locally and uses a 5-second script dispatch deadline. `NewStoreBounded(namespace, capacity, maxAttempts, timeoutMs)` chooses 1–60,000 ms. Use a separate idle single-owner Redis connection with explicit trusted localhost `Redis.ConnectLocalAuthenticated` where authentication is required.
 - `Enqueue(client, store, key, payload, delayMs)` is atomic and idempotent
   for the same key and payload; conflicting payload returns conflict.
   Keys 1–128 ASCII identifier bytes, UTF-8 payload ≤16 KiB, delay 0–7 days.
@@ -135,3 +135,7 @@ wang get . --install jobs --commit e6f7a6f77324f8c33e2cec25bd002d240b1d9d77 --in
 ```
 
 Actual fresh separate application/cache acquired both exact snapshots, v3 lock SHA256 `d747927336d1cc04a387840283dd35dba451395aa6f02ce311dbb60f36ba5cc1`, then with Git transport disabled strict ownership check (4 modules / 140 functions / 25 structs), native AOT and actual VM/native ACL Redis 8.0.2 lease lifecycle incl. concurrent claim passed. Final compiler SHA256 `0cf58e4e6eaface4b2efcdf5170d82c671f40d6db3d50ecd458b576900914248`. Both exact sources explicitly named, old commits verified reachable from named branches; no automatic transitive network, silent repin, private remote or all-platform claim. Separate temporary application/cache and disposable Redis process removed. Root package remains independent.
+
+## Current canonical graph
+
+Use `JobsRedis` (subdir `redis`) and `Redis` package aliases. The old lowercase examples and 47ee104 historical pins above are historical receipts only, not instructions for the canonical compiler. Current exact Redis pin 12e245c2157366ceee25e6de001748e82aaf1411; generated v3 lock SHA-256 67880c111dfa2cca80032cd164474bcc530203d2b1222d75e2b47bee28aae5a5. CWANG=0 Mac primary development compiler b7c9c8a64b3e: strict 3 modules/203 functions/34 structs, ownership clean; local synthetic VM 3/3 for prevalidation, deadline and unknown no replay. Eight API articles regenerated from an isolated ordinary project entry for GenerateApi; no new live Redis or native acceptance claim.

@@ -1,8 +1,8 @@
 // Exact disposable Redis fixture port and unique namespace only.
 import "../src/Lib.wang" as Jobs;
-import redis;
+import Redis;
 fn Racer(endpoint:string,password:string,ns:string,output:Channel<string>) {
-    const opened=redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,65536);
+    const opened=Redis.ConnectLocalAuthenticated(endpoint,"fixture",password,1000,65536);
     if (!opened.Ok) { output.Send("auth_failed"); return; }
     const client=opened.Client; const store=Jobs.NewStoreBounded(ns,2,2,1000);
     const result=Jobs.Claim(client,store,3000);
@@ -12,9 +12,9 @@ fn Racer(endpoint:string,password:string,ns:string,output:Channel<string>) {
 fn main() {
     const args=Os.Args(); AssertEq(args.Len(),4);
     const endpoint=args[0]; const user=args[1]; AssertEq(user,"fixture"); const password=args[2]; const ns=args[3];
-    const wrong=redis.ConnectLocalAuthenticated(endpoint,user,password+"wrong",1000,65536); Assert(!wrong.Ok);
-    const opened=redis.ConnectLocalAuthenticated(endpoint,user,password,1000,65536); Assert(opened.Ok);
-    const other=redis.ConnectLocalAuthenticated(endpoint,user,password,1000,65536); Assert(other.Ok);
+    const wrong=Redis.ConnectLocalAuthenticated(endpoint,user,password+"wrong",1000,65536); Assert(!wrong.Ok);
+    const opened=Redis.ConnectLocalAuthenticated(endpoint,user,password,1000,65536); Assert(opened.Ok);
+    const other=Redis.ConnectLocalAuthenticated(endpoint,user,password,1000,65536); Assert(other.Ok);
     const first=opened.Client; const second=other.Client;
     const store=Jobs.NewStoreBounded(ns,1,2,1000);
     Assert(Jobs.Enqueue(first,store,"job","payload",0).Ok);

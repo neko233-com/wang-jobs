@@ -1,11 +1,11 @@
 // Exact disposable Redis fixture port and unique namespace only.
 import "../src/Lib.wang" as Jobs;
-import redis;
+import Redis;
 fn main() {
     var args=Os.Args(); AssertEq(args.Len(),2);
     var port=ParseI32(args.Get(0)); var ns=args.Get(1);
-    var first=redis.Connect("127.0.0.1",port);
-    var second=redis.Connect("127.0.0.1",port);
+    var first=Redis.Connect("127.0.0.1",port);
+    var second=Redis.Connect("127.0.0.1",port);
     var store=Jobs.NewStore(ns,1,2);
     Assert(Jobs.Enqueue(first,store,"job","payload",0).Ok);
     AssertEq(Jobs.Forget(second,store,"job").Code,"not_terminal");

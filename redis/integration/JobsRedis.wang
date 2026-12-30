@@ -1,10 +1,10 @@
 // Disposable localhost Redis only. Pass a private random namespace and
 // exact verified fixture port. Never target an existing database.
 import "../src/Lib.wang" as Jobs;
-import redis;
+import Redis;
 
 fn Racer(port:int32, ns:string, output:Channel<string>) {
-    var client=redis.Connect("127.0.0.1",port);
+    var client=Redis.Connect("127.0.0.1",port);
     var store=Jobs.NewStore(ns,8,2);
     var result=Jobs.Claim(client,store,3000);
     if (result.Claimed) { output.Send("claimed:"+result.Token); }
@@ -14,7 +14,7 @@ fn Racer(port:int32, ns:string, output:Channel<string>) {
 fn main() {
     var args=Os.Args(); AssertEq(args.Len(),2);
     var port=ParseI32(args.Get(0)); var ns=args.Get(1);
-    var client=redis.Connect("127.0.0.1",port);
+    var client=Redis.Connect("127.0.0.1",port);
     var store=Jobs.NewStore(ns,8,2);
     Assert(store.Ok);
     Assert(Jobs.Enqueue(client,store,"race","茶",0).Ok);

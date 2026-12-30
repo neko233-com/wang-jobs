@@ -5,4 +5,4 @@ entry = "src/Lib.wang"
 description = "Opt-in single-primary Redis-backed bounded job queue"
 
 [dependencies]
-redis = { git = "https://github.com/neko233-com/wang-redis", branch = "main" }
+Redis = { git = "https://github.com/neko233-com/wang-redis", branch = "main" }

@@ -1,5 +1,5 @@
 import "../src/Lib.wang" as Jobs;
-import redis;
+import Redis;
 
 @Test
 fn QueueValidationDoesNotDispatch() {
@@ -7,7 +7,7 @@ fn QueueValidationDoesNotDispatch() {
     var socket=Net.TcpConnect(Net.LocalAddr(listener));
     var peer=Net.TcpAccept(listener);
     Net.SetTimeout(peer,1500);
-    var client=redis.AdoptSocket(socket,4096,1000);
+    var client=Redis.AdoptSocket(socket,4096,1000);
     Assert(!Jobs.NewStore("unsafe space",8,2).Ok);
     var store=Jobs.NewStore("test:jobs",8,2);
     Assert(store.Ok);
@@ -29,7 +29,7 @@ fn RedisScriptErrorIsUnknownAndNoReplay() {
     var socket=Net.TcpConnect(Net.LocalAddr(listener));
     var peer=Net.TcpAccept(listener);
     Net.SetTimeout(peer,1500);
-    var client=redis.AdoptSocket(socket,4096,1000);
+    var client=Redis.AdoptSocket(socket,4096,1000);
     var store=Jobs.NewStore("test:jobs",8,2);
     Net.TcpSend(peer,"-ERR synthetic-private-marker\r\n");
     var error=Jobs.Enqueue(client,store,"job","synthetic-payload",0);
@@ -46,7 +46,7 @@ fn RedisScriptErrorIsUnknownAndNoReplay() {
 @Test
 fn QueueDeadlineAndClosedClassification() {
     const listener=Net.TcpListen("127.0.0.1:0"); const socket=Net.TcpConnect(Net.LocalAddr(listener)); const peer=Net.TcpAccept(listener);
-    Net.SetTimeout(peer,1000); const client=redis.AdoptSocket(socket,65536,1000);
+    Net.SetTimeout(peer,1000); const client=Redis.AdoptSocket(socket,65536,1000);
     Assert(!Jobs.NewStoreBounded("fixture:jobs",8,2,0).Ok);
     Assert(!Jobs.NewStoreBounded("fixture:jobs",8,2,60001).Ok);
     const store=Jobs.NewStoreBounded("fixture:jobs",8,2,30); Assert(store.Ok);

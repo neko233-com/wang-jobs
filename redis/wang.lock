@@ -1,8 +1,8 @@
-version = 2
+version = 3
 
 [[packages]]
-name = "redis"
+name = "Redis"
 git = "https://github.com/neko233-com/wang-redis"
 selector = "branch"
 tag = "main"
-commit = "47ee104c1d51f4fd50249f9159a7f01f062367e6"
+commit = "12e245c2157366ceee25e6de001748e82aaf1411"

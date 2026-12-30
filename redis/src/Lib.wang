@@ -1,6 +1,6 @@
 // Opt-in single-primary Redis queue. All queue state is reserved namespace
 // data; no remote access occurs merely by importing this module.
-import redis;
+import Redis;
 
 pub class Store {
     Ok: bool;
@@ -57,7 +57,7 @@ fn ParseDecimal(value:string, maximum:int64) -> int64 {
 }
 fn ValidToken(value:string) -> bool { return ParseDecimal(value,9223372036854775807)>0; }
 
-fn Invoke(client:redis.RedisClient, store:Store, operation:string, id:string, data:string, delay:int64, token:string) -> Outcome {
+fn Invoke(client:Redis.RedisClient, store:Store, operation:string, id:string, data:string, delay:int64, token:string) -> Outcome {
     if (!ValidStore(store)) { return Result(false,"invalid_store",false); }
     const reply=client.TryJobOperation(store.Namespace,store.Capacity,store.MaxAttempts,operation,id,data,delay,token,store.TimeoutMs);
     // Fixed Redis capability supplies one canonical script and dispatch deadline.
@@ -102,33 +102,33 @@ fn Invoke(client:redis.RedisClient, store:Store, operation:string, id:string, da
     client.Close(); return Result(false,"invalid_reply",true);
 }
 // @api Atomically enqueue a delayed idempotent job; reject conflicting payloads. | 原子延迟幂等入队，拒绝相同键的冲突正文。
-pub fn Enqueue(client:redis.RedisClient, store:Store, key:string, payload:string, delayMs:int64) -> Outcome {
+pub fn Enqueue(client:Redis.RedisClient, store:Store, key:string, payload:string, delayMs:int64) -> Outcome {
     if (!ValidIdentifier(key,128)||payload.AsBytes().Len()>16384||delayMs<0||delayMs>604800000) { return Result(false,"invalid_job",false); }
     return Invoke(client,store,"enqueue",key,payload,delayMs,"");
 }
 // @api Refresh bounded expired leases and claim one ready job with exact decimal fencing token. | 有界刷新过期租约，领取一个就绪任务及精确十进制 fencing 令牌。
-pub fn Claim(client:redis.RedisClient, store:Store, leaseMs:int64) -> Outcome {
+pub fn Claim(client:Redis.RedisClient, store:Store, leaseMs:int64) -> Outcome {
     if (leaseMs<1 || leaseMs>86400000) { return Result(false,"invalid_lease",false); }
     return Invoke(client,store,"claim","","",leaseMs,"");
 }
 // @api Complete only a currently leased job with its exact unexpired token. | 仅用当前未过期的精确令牌确认任务。
-pub fn Ack(client:redis.RedisClient, store:Store, key:string, token:string) -> Outcome {
+pub fn Ack(client:Redis.RedisClient, store:Store, key:string, token:string) -> Outcome {
     if (!ValidIdentifier(key,128)||!ValidToken(token)) { return Result(false,"invalid_ack",false); }
     return Invoke(client,store,"ack",key,"",0,token);
 }
 
 // @api Release a current lease to delayed retry or terminal failure at the attempt limit. | 释放当前租约进入延迟重试或达到上限时终态失败。
-pub fn Nack(client:redis.RedisClient, store:Store, key:string, token:string, retryDelayMs:int64) -> Outcome {
+pub fn Nack(client:Redis.RedisClient, store:Store, key:string, token:string, retryDelayMs:int64) -> Outcome {
     if (!ValidIdentifier(key,128)||!ValidToken(token)||retryDelayMs<0||retryDelayMs>604800000) { return Result(false,"invalid_nack",false); }
     return Invoke(client,store,"nack",key,"",retryDelayMs,token);
 }
 // @api Extend without shortening the current unexpired lease; return server expiry. | 延长当前未过期租约且不可缩短，返回服务端到期时间。
-pub fn Renew(client:redis.RedisClient, store:Store, key:string, token:string, leaseMs:int64) -> Outcome {
+pub fn Renew(client:Redis.RedisClient, store:Store, key:string, token:string, leaseMs:int64) -> Outcome {
     if (!ValidIdentifier(key,128)||!ValidToken(token)||leaseMs<1||leaseMs>86400000) { return Result(false,"invalid_renew",false); }
     return Invoke(client,store,"renew",key,"",leaseMs,token);
 }
 // @api Release terminal job state and idempotency key without resetting queue token. | 释放终态任务及幂等键，不重置队列令牌。
-pub fn Forget(client:redis.RedisClient, store:Store, key:string) -> Outcome {
+pub fn Forget(client:Redis.RedisClient, store:Store, key:string) -> Outcome {
     if (!ValidIdentifier(key,128)) { return Result(false,"invalid_key",false); }
     return Invoke(client,store,"forget",key,"",0,"");
 }
